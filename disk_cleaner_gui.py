@@ -11,6 +11,9 @@ import ctypes
 import datetime as _dt
 import os
 import queue
+import re
+import shutil
+import subprocess
 import string
 import sys
 import threading
@@ -64,6 +67,74 @@ def relaunch_as_admin() -> bool:
 
 # 递归列出文件时的上限，避免整盘枚举卡死 UI / 内存
 FILE_LIST_MAX_RECURSIVE = 300_000
+
+# 勾选删除时：仅对「视频」文件删除其父文件夹（文件夹行则删除该文件夹本身）
+VIDEO_EXTENSIONS = frozenset(
+    {
+        ".mp4", ".mkv", ".avi", ".mov", ".wmv", ".webm", ".flv", ".m4v",
+        ".mpeg", ".mpg", ".3gp", ".ts", ".m2ts", ".rmvb", ".rm", ".asf",
+    }
+)
+
+
+def _norm_path_key(path: Path) -> str:
+    try:
+        return str(path.resolve()).lower()
+    except OSError:
+        return str(path).lower()
+
+
+def folder_name_looks_like_id_prefix(name: str) -> bool:
+    """
+    「以 ID 开头」的判定（满足任一即可）：
+    - 不区分大小写以字母 id 开头（如 ID123、id_cache）
+    - 以至少 4 位连续数字开头（如 12345678_xxx）
+    - 以标准 UUID 前缀开头（xxxxxxxx-xxxx-）
+    """
+    n = (name or "").strip()
+    if not n:
+        return False
+    if n.lower().startswith("id"):
+        return True
+    if re.match(r"^\d{4,}", n):
+        return True
+    if re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-", n):
+        return True
+    return False
+
+
+def _is_drive_root(path: Path) -> bool:
+    try:
+        p = path.resolve()
+    except OSError:
+        p = path
+    try:
+        return p.parent == p
+    except OSError:
+        return False
+
+
+def _is_protected_system_folder(path: Path) -> bool:
+    """避免误删系统关键根目录。"""
+    if _is_drive_root(path):
+        return True
+    try:
+        rp = path.resolve()
+    except OSError:
+        rp = path
+    s = str(rp).rstrip("\\/").lower()
+    windir = os.environ.get("WINDIR", r"C:\Windows").lower()
+    programfiles = os.environ.get("ProgramFiles", r"C:\Program Files").lower()
+    programfiles_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)").lower()
+    if s == windir or s.startswith(windir + "\\"):
+        return True
+    if s == programfiles or s.startswith(programfiles + "\\"):
+        return True
+    if s == programfiles_x86 or s.startswith(programfiles_x86 + "\\"):
+        return True
+    if s.endswith(":\\windows\\system32") or "\\windows\\system32\\" in s + "\\":
+        return True
+    return False
 
 
 @dataclass
@@ -151,6 +222,7 @@ class DiskCleanerApp:
         self._file_sort_column = "name"
         self._file_sort_reverse = False
         self._browse_gen = 0
+        self._file_checked_paths: set[str] = set()
 
         self._build_ui()
         self._refresh_admin_state()
@@ -297,19 +369,37 @@ class DiskCleanerApp:
             command=self._browse_refresh,
         ).pack(side=tk.LEFT, padx=(6, 0))
 
+        bar2 = ttk.Frame(parent, padding=(0, 6, 0, 0))
+        bar2.pack(side=tk.TOP, fill=tk.X)
+        ttk.Button(bar2, text="列表全勾选", command=self._file_check_all).pack(side=tk.LEFT)
+        ttk.Button(bar2, text="列表全不选", command=self._file_uncheck_all).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(
+            bar2,
+            text="删除勾选所在文件夹",
+            command=self._confirm_delete_checked_folders,
+        ).pack(side=tk.LEFT, padx=(16, 0))
+        ttk.Label(
+            bar2,
+            text="（仅删除名称以 ID/数字/UUID 前缀的文件夹；视频文件删其父目录）",
+            foreground="#666",
+        ).pack(side=tk.LEFT, padx=(12, 0))
+
         self.file_status_lbl = ttk.Label(parent, text="", foreground="#444")
         self.file_status_lbl.pack(side=tk.TOP, fill=tk.X, pady=(0, 4))
 
         ff = ttk.Frame(parent)
         ff.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
         fcols = ("name", "kind", "size", "mtime", "fullpath")
+        self._file_col_id_fullpath = f"#{fcols.index('fullpath') + 1}"
         self.file_tree = ttk.Treeview(
             ff,
             columns=fcols,
-            show="headings",
+            show="tree headings",
             selectmode="browse",
             height=16,
         )
+        self.file_tree.heading("#0", text="勾选")
+        self.file_tree.column("#0", width=52, anchor=tk.CENTER, stretch=False)
         self._file_heading_titles = {
             "name": "名称",
             "kind": "类型",
@@ -323,11 +413,11 @@ class DiskCleanerApp:
                 text=title,
                 command=lambda c=cid: self._on_file_sort_click(c),
             )
-        self.file_tree.column("name", width=220, anchor=tk.W, stretch=True)
+        self.file_tree.column("name", width=200, anchor=tk.W, stretch=True)
         self.file_tree.column("kind", width=72, anchor=tk.CENTER, stretch=False)
         self.file_tree.column("size", width=100, anchor=tk.E, stretch=False)
         self.file_tree.column("mtime", width=150, anchor=tk.CENTER, stretch=False)
-        self.file_tree.column("fullpath", width=380, anchor=tk.W, stretch=True)
+        self.file_tree.column("fullpath", width=340, anchor=tk.W, stretch=True)
 
         f_vsb = ttk.Scrollbar(ff, orient="vertical", command=self.file_tree.yview)
         f_hsb = ttk.Scrollbar(ff, orient="horizontal", command=self.file_tree.xview)
@@ -338,6 +428,7 @@ class DiskCleanerApp:
         ff.grid_rowconfigure(0, weight=1)
         ff.grid_columnconfigure(0, weight=1)
 
+        self.file_tree.bind("<Button-1>", self._on_file_tree_click)
         self.file_tree.bind("<Double-1>", self._on_file_tree_double_click)
         self._update_file_headings()
 
@@ -482,30 +573,212 @@ class DiskCleanerApp:
             mt_txt = "—"
             if row.mtime is not None:
                 mt_txt = _dt.datetime.fromtimestamp(row.mtime).strftime("%Y-%m-%d %H:%M:%S")
+            k = _norm_path_key(row.path)
+            sym = "[x]" if k in self._file_checked_paths else "[ ]"
             self.file_tree.insert(
                 "",
                 tk.END,
                 iid=str(i),
+                text=sym,
                 values=(row.name, row.kind, sz_txt, mt_txt, str(row.path)),
             )
 
-    def _on_file_tree_double_click(self, _event: tk.Event) -> None:
-        if self.browse_mode_var.get() != "flat":
+    def _on_file_tree_click(self, event: tk.Event) -> str | None:
+        if self.file_tree.identify_region(event.x, event.y) != "tree":
+            return None
+        row_id = self.file_tree.identify_row(event.y)
+        if not row_id:
+            return "break"
+        try:
+            idx = int(row_id)
+        except ValueError:
+            return "break"
+        if idx < 0 or idx >= len(self._file_rows):
+            return "break"
+        row = self._file_rows[idx]
+        k = _norm_path_key(row.path)
+        if k in self._file_checked_paths:
+            self._file_checked_paths.discard(k)
+        else:
+            self._file_checked_paths.add(k)
+        sym = "[x]" if k in self._file_checked_paths else "[ ]"
+        self.file_tree.item(row_id, text=sym)
+        self.file_tree.selection_set(row_id)
+        return "break"
+
+    def _file_check_all(self) -> None:
+        for row in self._file_rows:
+            self._file_checked_paths.add(_norm_path_key(row.path))
+        self._render_file_tree()
+
+    def _file_uncheck_all(self) -> None:
+        self._file_checked_paths.clear()
+        self._render_file_tree()
+
+    def _folder_target_for_delete_row(self, row: _FileRow) -> Path:
+        """视频/文件：删除其上一级目录；勾选文件夹：删除该文件夹本身。"""
+        if row.kind == "文件夹":
+            return row.path.resolve()
+        return row.path.resolve().parent
+
+    def _confirm_delete_checked_folders(self) -> None:
+        if not self._file_checked_paths:
+            messagebox.showinfo(APP_TITLE, "请先勾选条目。")
             return
-        sel = self.file_tree.selection()
-        if not sel:
+        if self.worker and self.worker.is_alive():
+            messagebox.showinfo(APP_TITLE, "正在执行清理扫描/删除，请稍后再试。")
+            return
+
+        rows = [
+            r
+            for r in self._file_rows
+            if _norm_path_key(r.path) in self._file_checked_paths
+        ]
+        skipped_non_video: list[str] = []
+        id_mismatch: list[str] = []
+        protected: list[str] = []
+        folders_ok: dict[str, Path] = {}
+
+        for row in rows:
+            if row.kind == "文件":
+                if row.path.suffix.lower() not in VIDEO_EXTENSIONS:
+                    skipped_non_video.append(str(row.path))
+                    continue
+            folder = self._folder_target_for_delete_row(row)
+            try:
+                folder = folder.resolve()
+            except OSError:
+                pass
+            fk = str(folder).lower()
+            if _is_drive_root(folder) or _is_protected_system_folder(folder):
+                protected.append(str(folder))
+                continue
+            if not folder_name_looks_like_id_prefix(folder.name):
+                id_mismatch.append(f"{folder}\n  （文件夹名「{folder.name}」不符合以 ID 开头的规则）")
+                continue
+            folders_ok[fk] = folder
+
+        if skipped_non_video:
+            messagebox.showwarning(
+                APP_TITLE,
+                "以下条目不是视频文件，已跳过（仅视频会删除其父文件夹）：\n"
+                + "\n".join(skipped_non_video[:15])
+                + (f"\n…共 {len(skipped_non_video)} 项" if len(skipped_non_video) > 15 else ""),
+            )
+        if id_mismatch:
+            messagebox.showerror(
+                APP_TITLE,
+                "以下目标文件夹名称不以规则要求的 ID 开头，已取消对应删除：\n"
+                + "\n".join(id_mismatch[:12])
+                + (f"\n…共 {len(id_mismatch)} 项" if len(id_mismatch) > 12 else ""),
+            )
+        if protected:
+            messagebox.showerror(
+                APP_TITLE,
+                "以下路径受保护，禁止删除：\n" + "\n".join(protected[:12]),
+            )
+
+        to_delete = list(folders_ok.values())
+        if not to_delete:
+            messagebox.showinfo(APP_TITLE, "没有可删除的文件夹（请检查规则与勾选）。")
+            return
+
+        preview = "\n".join(str(p) for p in to_delete[:25])
+        if len(to_delete) > 25:
+            preview += f"\n…等共 {len(to_delete)} 个文件夹"
+        if not messagebox.askyesno(
+            APP_TITLE,
+            "将永久删除以下整个文件夹（不可恢复）：\n\n"
+            + preview
+            + "\n\n确定继续吗？",
+            icon="warning",
+        ):
+            return
+
+        self.file_status_lbl.config(text="正在删除文件夹…")
+
+        def work(paths: list[Path]) -> None:
+            ok = 0
+            errs: list[str] = []
+            for fp in paths:
+                try:
+                    shutil.rmtree(fp)
+                    ok += 1
+                except OSError as e:
+                    errs.append(f"{fp}\n  {e}")
+            self.msg_q.put(("folder_deleted", ok, errs))
+
+        threading.Thread(target=work, args=(to_delete,), daemon=True).start()
+
+    def _explorer_exe(self) -> str:
+        return os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "explorer.exe")
+
+    def _open_row_in_explorer(self, row: _FileRow) -> None:
+        """在资源管理器中打开：文件夹则打开该目录；文件则 /select 选中该文件。
+
+        注意：对 explorer 禁止使用 CREATE_NO_WINDOW，否则在部分系统上会错误打开
+        「快速访问 / OneDrive」等默认位置而非目标路径。
+        """
+        try:
+            rp = row.path.resolve()
+        except OSError:
+            rp = row.path
+        exe = self._explorer_exe()
+        try:
+            if rp.is_dir():
+                subprocess.Popen([exe, os.path.normpath(os.fspath(rp))])
+                return
+            if rp.is_file():
+                norm = os.path.normpath(os.fspath(rp))
+                # 路径与 /select, 分开传参，避免解析错误
+                subprocess.Popen([exe, "/select,", norm])
+                return
+            par = rp.parent
+            if par.is_dir():
+                subprocess.Popen([exe, os.path.normpath(os.fspath(par))])
+            else:
+                messagebox.showwarning(APP_TITLE, f"路径不存在，无法打开：\n{rp}")
+        except OSError as e:
+            messagebox.showerror(APP_TITLE, f"无法打开资源管理器：\n{e}")
+
+    def _double_click_hit_fullpath_column(self, event: tk.Event, row_id: str) -> bool:
+        """用单元格 bbox 判断点击是否在「完整路径」列（比 identify_column 更稳）。"""
+        try:
+            bx = self.file_tree.bbox(row_id, "fullpath")
+        except tk.TclError:
+            bx = None
+        if bx:
+            x, y, w, h = bx
+            if x <= event.x < x + w and y <= event.y < y + h:
+                return True
+        col = self.file_tree.identify_column(event.x)
+        return col == self._file_col_id_fullpath
+
+    def _on_file_tree_double_click(self, event: tk.Event) -> None:
+        row_id = self.file_tree.identify_row(event.y)
+        if not row_id:
             return
         try:
-            idx = int(sel[0])
-        except (ValueError, IndexError):
+            idx = int(row_id)
+        except ValueError:
             return
         if idx < 0 or idx >= len(self._file_rows):
             return
         row = self._file_rows[idx]
-        if row.kind != "文件夹":
+
+        if self._double_click_hit_fullpath_column(event, row_id):
+            self._open_row_in_explorer(row)
             return
-        self.browse_path_var.set(str(row.path) + "\\")
-        self._browse_refresh()
+
+        if row.kind == "文件夹":
+            self.browse_path_var.set(str(row.path.resolve()) + "\\")
+            self.browse_mode_var.set("flat")
+            self._browse_refresh()
+            return
+        try:
+            os.startfile(str(row.path))
+        except OSError as e:
+            messagebox.showerror(APP_TITLE, f"无法用默认程序打开：\n{e}")
 
     # ---------------- 状态区 ----------------
     def _refresh_admin_state(self) -> None:
@@ -778,6 +1051,7 @@ class DiskCleanerApp:
                     _, gen, rows, extra = msg
                     if gen != self._browse_gen:
                         continue
+                    self._file_checked_paths.clear()
                     self._file_rows = rows
                     self._apply_file_sort_and_render()
                     if hasattr(self, "file_refresh_btn"):
@@ -800,6 +1074,20 @@ class DiskCleanerApp:
                         self.file_go_btn.state(["!disabled"])
                         self.file_up_btn.state(["!disabled"])
                     self.file_status_lbl.config(text=f"读取失败: {err}")
+                elif tag == "folder_deleted":
+                    ok, errs = msg[1], msg[2]
+                    self._file_checked_paths.clear()
+                    txt = f"已删除 {ok} 个文件夹。"
+                    if errs:
+                        txt += "\n\n失败：\n" + "\n".join(errs[:15])
+                        if len(errs) > 15:
+                            txt += f"\n…共 {len(errs)} 条"
+                        messagebox.showwarning(APP_TITLE, txt)
+                    else:
+                        messagebox.showinfo(APP_TITLE, txt)
+                    if hasattr(self, "file_status_lbl"):
+                        self.file_status_lbl.config(text="就绪")
+                    self._browse_refresh()
         except queue.Empty:
             pass
         self.root.after(120, self._drain_queue)
