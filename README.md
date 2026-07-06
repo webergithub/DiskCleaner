@@ -63,3 +63,13 @@ build_exe.bat
 - `hiberfil.sys`、`pagefile.sys` 在 **非管理员** 下可能读取不到大小，显示 0 字节属正常；以管理员运行后即可看到真实大小。
 - 关闭休眠 (`powercfg /h off`) 之后将 **无法使用 Windows 快速启动 / 休眠**；如需恢复，运行管理员 PowerShell：`powercfg /h on`。
 - DISM `/ResetBase` 之后将 **无法卸载已安装的更新**，请评估后再使用。
+
+## 关于 OPC Studio · About
+
+**DiskCleaner** 是 **[OPC Studio](https://opcstudio.cc/)** 的开源项目之一 —— 一个专注于 AI 工具与交互式体验的独立工作室。
+
+- 🧹 **[DiskCleaner · 磁盘清理工具](https://opcstudio.cc/disk-cleaner/)** —— 本项目（Windows 磁盘清理，含 EXE 下载与源码）
+- ✈️ **[AirportTwin · 机场数字孪生](https://opcstudio.cc/airport-twin/)** —— 机场地面运行数字孪生
+- 🛗 **[ElevatorTwin · 电梯数字孪生](https://opcstudio.cc/elevator-twin/)** —— 电梯调度数字孪生
+- 🏠 **[HouseTwin · 3D 住宅设计器](https://opcstudio.cc/house-twin/)** —— 参数化 3D 户型 / 室内设计
+- 🌐 **全部项目 → [opcstudio.cc](https://opcstudio.cc/)**
